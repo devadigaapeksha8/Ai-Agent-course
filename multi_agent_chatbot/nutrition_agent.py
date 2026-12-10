@@ -60,10 +60,10 @@ def calorie_lookup_tool(query: str, max_results: int = 3) -> str:
 exa_search_mcp = MCPServerStreamableHttp(
     name="Exa Search MCP",
     params={
-        "url": f"https://mcp.exa.ai/mcp?{os.environ.get('EXA_API_KEY')}",
-        "timeout": 90,
+        "url": f"https://mcp.exa.ai/mcp?exaApiKey{os.environ.get('EXA_API_KEY')}",
+        "timeout": 200,
     },
-    client_session_timeout_seconds=90,
+    client_session_timeout_seconds=200,
     cache_tools_list=True,
     max_retry_attempts=1,
 )
@@ -116,6 +116,7 @@ breakfast_price_checker_agent = Agent(
     name="Breakfast Price Checker Assistant",
     instructions="""
     * You are a helpful assistant that takes multiple breakfast items (with ingredients and calories) and checks for the price of the ingredients.
+    * You give prices in INR.
     * Use the exa search to get an approximate price for the ingredients.
     * In your final output prove the meal name, ingredients with calories and price for each meal.
     * Use markdown and be as concise as possible.
@@ -128,6 +129,7 @@ breakfast_advisor = Agent(
     name="Breakfast Advisor",
     instructions="""
     * You are a breakfast advisor. You come up with meal plans for the user based on their preferences.
+    * You give prices in INR.
     * You also calculate the calories for the meal and its ingredients.
     * Based on the breakfast meals and the calories that you get from upstream agents,
     * Create a meal plan for the user. For each meal, give a name, the ingredients, and the calories
