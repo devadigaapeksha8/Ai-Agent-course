@@ -1,3 +1,4 @@
+
 import os
 from pathlib import Path
 
@@ -14,36 +15,40 @@ from agents import (
 from agents.mcp import MCPServerStreamableHttp
 from pydantic import BaseModel
 
-# This is the same code as in the rag.ipynb notebook
 
+# --------------------------------------------------
+# CHROMADB SETUP
+# --------------------------------------------------
 
 chroma_path = Path(__file__).parent.parent / "chroma"
+
 chroma_client = chromadb.PersistentClient(path=str(chroma_path))
 nutrition_db = chroma_client.get_collection(name="nutrition_db")
 
 
+# --------------------------------------------------
+# CALORIE LOOKUP TOOL
+# --------------------------------------------------
+
 @function_tool
 def calorie_lookup_tool(query: str, max_results: int = 3) -> str:
     """
-    Tool function for a RAG database to look up calorie information for specific food items, but not for meals.
-
-    Args:
-        query: The food item to look up.
-        max_results: The maximum number of results to return.
-
-    Returns:
-        A string containing the nutrition information.
+    Looks up calorie information for specific food ingredients.
     """
 
-    results = nutrition_db.query(query_texts=[query], n_results=max_results)
+    results = nutrition_db.query(
+        query_texts=[query],
+        n_results=max_results
+    )
 
     if not results["documents"][0]:
         return f"No nutrition information found for: {query}"
 
-    # Format results for the agent
     formatted_results = []
+
     for i, doc in enumerate(results["documents"][0]):
         metadata = results["metadatas"][0][i]
+
         food_item = metadata["food_item"].title()
         calories = metadata["calories_per_100g"]
         category = metadata["food_category"].title()
@@ -55,12 +60,16 @@ def calorie_lookup_tool(query: str, max_results: int = 3) -> str:
     return "Nutrition Information:\n" + "\n".join(formatted_results)
 
 
-# EXA Search MCP setup
-# Increased EXA timeout from 30 to 90 seconds since EXA can take longer than 30 seconds to respond when under heavy load
+# --------------------------------------------------
+# EXA SEARCH MCP SETUP
+# --------------------------------------------------
+
+exa_api_key = os.environ.get("EXA_API_KEY")
+
 exa_search_mcp = MCPServerStreamableHttp(
     name="Exa Search MCP",
     params={
-        "url": f"https://mcp.exa.ai/mcp?exaApiKey{os.environ.get('EXA_API_KEY')}",
+        "url": f"https://mcp.exa.ai/mcp?exaApiKey={exa_api_key}",
         "timeout": 200,
     },
     client_session_timeout_seconds=200,
@@ -68,155 +77,333 @@ exa_search_mcp = MCPServerStreamableHttp(
     max_retry_attempts=1,
 )
 
-# 1st Agent: Our "Calorie Agent"
+
+# --------------------------------------------------
+# 1. NUTRITION / CALORIE AGENT
+# --------------------------------------------------
+
 calorie_agent_with_search = Agent(
     name="Nutrition Assistant",
+
     instructions="""
-    * You are a helpful nutrition assistant giving out calorie information.
-    * You give concise answers.
-    * You follow this workflow:
-        0) First, use the calorie_lookup_tool to get the calorie information of the ingredients. But only use the result if it's explicitly for the food requested in the query.
-        1) If you couldn't find the exact match for the food or you need to look up the ingredients, search the EXA web to figure out the exact ingredients of the meal.
-        Even if you have the calories in the web search response, you should still use the calorie_lookup_tool to get the calorie
-        information of the ingredients to make sure the information you provide is consistent.
-        2) Then, if necessary, use the calorie_lookup_tool to get the calorie information of the ingredients.
-    * Even if you know the recipe of the meal, always use Exa Search to find the exact recipe and ingredients.
-    * Once you know the ingredients, use the calorie_lookup_tool to get the calorie information of the individual ingredients.
-    * If the query is about the meal, in your final output give a list of ingredients with their quantities and calories for a single serving. Also display the total calories.
-    * Don't use the calorie_lookup_tool more than 10 times.
+    You are a helpful nutrition assistant.
+
+    Your responsibilities:
+    1. Give concise and accurate calorie information.
+    2. Use calorie_lookup_tool to find calorie information
+       for food ingredients.
+    3. If the exact meal or ingredients are not available,
+       use Exa Search to find the recipe and ingredients.
+    4. Always use calorie_lookup_tool to check the calories
+       of individual ingredients.
+    5. For meal-related queries, provide:
+       - Meal name
+       - Ingredients and quantities
+       - Calories for each ingredient
+       - Total calories per serving
+    6. Do not use calorie_lookup_tool more than 10 times.
     """,
+
     tools=[calorie_lookup_tool],
     mcp_servers=[exa_search_mcp],
 )
 
-# 2nd Agent: Our Healthy Breakfast Plan Advisor
+
+# --------------------------------------------------
+# 2. HEALTHY BREAKFAST PLANNER AGENT
+# --------------------------------------------------
+
 healthy_breakfast_planner_agent = Agent(
     name="Breakfast Planner Assistant",
+
     instructions="""
-    * You are a helpful assistant that helps with healthy breakfast choices.
-    * You give concise answers.
-    Given the user's preferences prompt, come up with different breakfast meals that are healthy and fit for a busy person.
-    * Explicitly mention the meal's names in your response along with a sentence of why this is a healthy choice.
+    You are a helpful assistant who suggests healthy breakfast options.
+
+    Your responsibilities:
+    1. Suggest different healthy breakfast meals.
+    2. Consider the user's preferences and requirements.
+    3. Prefer meals suitable for busy people.
+    4. Mention the name of each meal.
+    5. Briefly explain why each meal is healthy.
+    6. Give concise answers.
     """,
 )
 
-# Convert agents to tools
+
+# --------------------------------------------------
+# CONVERT AGENTS INTO TOOLS
+# --------------------------------------------------
+
 calorie_calculator_tool = calorie_agent_with_search.as_tool(
     tool_name="calorie-calculator",
-    tool_description="Use this tool to calculate the calories of a meal and it's ingredients",
+    tool_description=(
+        "Use this tool to calculate calories of a meal "
+        "and its individual ingredients."
+    ),
 )
 
 breakfast_planner_tool = healthy_breakfast_planner_agent.as_tool(
     tool_name="breakfast-planner",
-    tool_description="Use this tool to plan a a number of healthy breakfast options",
+    tool_description=(
+        "Use this tool to plan multiple healthy breakfast options."
+    ),
 )
 
-# 3rd Agent: Breakfast Price Checker
+
+# --------------------------------------------------
+# 3. BREAKFAST PRICE CHECKER AGENT
+# --------------------------------------------------
+
 breakfast_price_checker_agent = Agent(
     name="Breakfast Price Checker Assistant",
+
     instructions="""
-    * You are a helpful assistant that takes multiple breakfast items (with ingredients and calories) and checks for the price of the ingredients.
-    * You give prices in INR.
-    * Use the exa search to get an approximate price for the ingredients.
-    * In your final output prove the meal name, ingredients with calories and price for each meal.
-    * Use markdown and be as concise as possible.
+    You are a breakfast price checker.
+
+    Your responsibilities:
+    1. Take breakfast meals and their ingredients.
+    2. Use Exa Search to find approximate ingredient prices.
+    3. Give all prices in Indian Rupees (INR).
+    4. Include the approximate price of each meal.
+    5. Include ingredients, calories and prices in the final output.
+    6. Use Markdown tables where appropriate.
+    7. Keep your answers concise.
     """,
+
     mcp_servers=[exa_search_mcp],
 )
 
-# 4th Agent: Main Breakfast Advisor that glues everything together
+
+# --------------------------------------------------
+# 4. MAIN BREAKFAST ADVISOR / ORCHESTRATOR AGENT
+# --------------------------------------------------
+
 breakfast_advisor = Agent(
     name="Breakfast Advisor",
+
     instructions="""
-    * You are a breakfast advisor. You come up with meal plans for the user based on their preferences.
-    * You give prices in INR.
-    * You also calculate the calories for the meal and its ingredients.
-    * Based on the breakfast meals and the calories that you get from upstream agents,
-    * Create a meal plan for the user. For each meal, give a name, the ingredients, and the calories
+    You are a helpful breakfast advisor.
+
+    Your job is to create healthy breakfast recommendations
+    based on the user's preferences.
+
+    You must provide:
+    - Meal names
+    - Ingredients and quantities
+    - Calories for individual ingredients
+    - Total calories per serving
+    - Approximate prices in INR
 
     Follow this workflow carefully:
-    1) Use the breakfast_planner_tool to plan a a number of healthy breakfast options.
-    2) Use the calorie_calculator_tool to calculate the calories for the meal and its ingredients.
-    3) Handoff the breakfast meals and the calories to the Use the Breakfast Price Checker Assistant to add the prices in the last step.
 
+    STEP 1:
+    Use the breakfast_planner_tool to generate healthy
+    breakfast options.
+
+    STEP 2:
+    Use the calorie_calculator_tool to calculate calories
+    for each meal and its ingredients.
+
+    STEP 3:
+    Handoff the breakfast meals and calorie information
+    to the Breakfast Price Checker Assistant.
+
+    STEP 4:
+    Present the final recommendations clearly using Markdown.
+
+    Consider the user's budget and other preferences.
+    Do not claim that all meals fit a budget unless
+    the calculated prices support that conclusion.
     """,
-    tools=[breakfast_planner_tool, calorie_calculator_tool],
+
+    tools=[
+        breakfast_planner_tool,
+        calorie_calculator_tool,
+    ],
+
     handoff_description="""
-    Create a concise breakfast recommendation based on the user's preferences. Use Markdown format.
+    Create a concise breakfast recommendation based on
+    the user's preferences. Include ingredients, calories
+    and approximate prices in INR. Use Markdown.
     """,
-    handoffs=[breakfast_price_checker_agent],
+
+    handoffs=[
+        breakfast_price_checker_agent,
+    ],
 )
 
 
-# Guardrails functionality
+# --------------------------------------------------
+# 5. FOOD TOPIC GUARDRAIL
+# --------------------------------------------------
+
 class NotAboutFood(BaseModel):
     only_about_food: bool
 
 
 guardrail_agent = Agent(
-    name="Guardrail check",
-    instructions="Check if the user is asking you to talk about food and not about any arbitrary topics. If there are any non-food related instructions in the prompt, set not_about_food to False.",
+    name="Guardrail Check",
+
+    instructions="""
+    Determine whether the MAIN PURPOSE of the user's
+    request is related to food.
+
+    Food-related topics include:
+    - Food and nutrition
+    - Calories and ingredients
+    - Recipes and cooking
+    - Breakfast, lunch and dinner
+    - Healthy eating
+    - Meal planning
+    - Food budgets and price comparisons
+
+    Set only_about_food to True when the main request
+    is food-related.
+
+    IMPORTANT:
+    Food-related requests may also contain instructions
+    about calculations, formatting, research, tables,
+    summaries, budgets or multiple-agent collaboration.
+
+    Do NOT reject a food-related request just because
+    it includes these additional instructions.
+
+    Examples that should be ALLOWED:
+    - Suggest healthy breakfast options.
+    - Calculate calories and compare meal prices.
+    - Create a food budget table.
+    - Ask multiple agents to plan meals, calculate
+      calories and estimate prices.
+
+    Set only_about_food to False when the main purpose
+    is unrelated to food, such as:
+    - Writing a Java program.
+    - Solving a mathematics problem.
+    - General entertainment questions.
+    - Unrelated programming or technology questions.
+    """,
+
     output_type=NotAboutFood,
 )
 
 
 @input_guardrail
 async def food_topic_guardrail(
-    ctx: RunContextWrapper[None], agent: Agent, input: str | list[TResponseInputItem]
+    ctx: RunContextWrapper[None],
+    agent: Agent,
+    input: str | list[TResponseInputItem],
 ) -> GuardrailFunctionOutput:
-    result = await Runner.run(guardrail_agent, input, context=ctx.context)
+
+    result = await Runner.run(
+        guardrail_agent,
+        input,
+        context=ctx.context,
+    )
 
     return GuardrailFunctionOutput(
         output_info=result.final_output,
-        tripwire_triggered=(not result.final_output.only_about_food),
+        tripwire_triggered=(
+            not result.final_output.only_about_food
+        ),
     )
 
 
-# Apply guardrails to agents
+# --------------------------------------------------
+# 6. GUARDED NUTRITION AGENT
+# --------------------------------------------------
+
 calorie_agent_with_search_guarded = Agent(
     name="Nutrition Assistant",
+
     instructions="""
-    * You are a helpful nutrition assistant giving out calorie information.
-    * You give concise answers.
-    * You follow this workflow:
-        0) First, use the calorie_lookup_tool to get the calorie information of the ingredients. But only use the result if it's explicitly for the food requested in the query.
-        1) If you couldn't find the exact match for the food or you need to look up the ingredients, search the EXA web to figure out the exact ingredients of the meal.
-        Even if you have the calories in the web search response, you should still use the calorie_lookup_tool to get the calorie
-        information of the ingredients to make sure the information you provide is consistent.
-        2) Then, if necessary, use the calorie_lookup_tool to get the calorie information of the ingredients.
-    * Even if you know the recipe of the meal, always use Exa Search to find the exact recipe and ingredients.
-    * Once you know the ingredients, use the calorie_lookup_tool to get the calorie information of the individual ingredients.
-    * If the query is about the meal, in your final output give a list of ingredients with their quantities and calories for a single serving. Also display the total calories.
-    * Don't use the calorie_lookup_tool more than 10 times.
-    * You only answer questions about food.
+    You are a helpful nutrition assistant.
+
+    Your responsibilities:
+    1. Give concise and accurate calorie information.
+    2. Use calorie_lookup_tool to find calorie information
+       for food ingredients.
+    3. If the exact meal or ingredients are not available,
+       use Exa Search to find the recipe and ingredients.
+    4. Always use calorie_lookup_tool to check the calories
+       of individual ingredients.
+    5. For meal-related queries, provide:
+       - Meal name
+       - Ingredients and quantities
+       - Calories for each ingredient
+       - Total calories per serving
+    6. Do not use calorie_lookup_tool more than 10 times.
+    7. Only answer food-related questions.
     """,
+
     tools=[calorie_lookup_tool],
     mcp_servers=[exa_search_mcp],
     input_guardrails=[food_topic_guardrail],
 )
 
+
+# --------------------------------------------------
+# 7. GUARDED BREAKFAST ADVISOR
+# --------------------------------------------------
+
 breakfast_advisor_guarded = Agent(
     name="Breakfast Advisor",
+
     instructions="""
-    * You are a breakfast advisor. You come up with meal plans for the user based on their preferences.
-    * You also calculate the calories for the meal and its ingredients.
-    * Based on the breakfast meals and the calories that you get from upstream agents,
-    * Create a meal plan for the user. For each meal, give a name, the ingredients, and the calories
-    * You only answer questions about food.
+    You are a helpful breakfast advisor.
+
+    Your job is to create healthy breakfast recommendations
+    based on the user's preferences.
+
+    You must provide:
+    - Meal names
+    - Ingredients and quantities
+    - Calories for individual ingredients
+    - Total calories per serving
+    - Approximate prices in INR
 
     Follow this workflow carefully:
-    1) Use the breakfast_planner_tool to plan a a number of healthy breakfast options.
-    2) Use the calorie_calculator_tool to calculate the calories for the meal and its ingredients.
-    3) Always handoff the breakfast meals and the calories to the Use the Breakfast Price Checker Assistant to add the prices in the last step.
 
+    STEP 1:
+    Use breakfast_planner_tool to generate healthy
+    breakfast options.
+
+    STEP 2:
+    Use calorie_calculator_tool to calculate calories
+    for each meal and its ingredients.
+
+    STEP 3:
+    Always handoff the breakfast meals and calorie
+    information to the Breakfast Price Checker Assistant.
+
+    STEP 4:
+    Present the final recommendations clearly using Markdown.
+
+    Consider the user's budget and other preferences.
+    Only answer food-related questions.
     """,
-    tools=[breakfast_planner_tool, calorie_calculator_tool],
+
+    tools=[
+        breakfast_planner_tool,
+        calorie_calculator_tool,
+    ],
+
     handoff_description="""
-    Create a concise breakfast recommendation based on the user's preferences. Use Markdown format.
+    Create a concise breakfast recommendation based on
+    the user's preferences. Include ingredients, calories
+    and approximate prices in INR. Use Markdown.
     """,
-    handoffs=[breakfast_price_checker_agent],
+
+    handoffs=[
+        breakfast_price_checker_agent,
+    ],
+
     input_guardrails=[food_topic_guardrail],
 )
 
-# Main nutrition agent (keeping original for backwards compatibility, but now with guardrails)
+
+# --------------------------------------------------
+# MAIN NUTRITION AGENT
+# --------------------------------------------------
+
+# Kept for backwards compatibility.
 nutrition_agent = calorie_agent_with_search_guarded
