@@ -14,6 +14,16 @@ from agents import (
 )
 from agents.mcp import MCPServerStreamableHttp
 from pydantic import BaseModel
+from openai import AsyncOpenAI
+from agents import set_default_openai_client, set_default_openai_api, set_tracing_disabled
+
+gemini_client = AsyncOpenAI(
+    api_key=os.environ["GEMINI_API_KEY"],
+    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+)
+set_default_openai_client(gemini_client, use_for_tracing=False)
+set_default_openai_api("chat_completions")
+set_tracing_disabled(True)
 
 
 # --------------------------------------------------
